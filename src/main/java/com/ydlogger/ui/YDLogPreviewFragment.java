@@ -1,20 +1,30 @@
 package com.ydlogger.ui;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 import androidx.core.content.FileProvider;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.fragment.app.Fragment;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
@@ -29,19 +39,22 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Log preview with search, filter by tag, and share — mirrors iOS YDLogPreviewViewController.
+ * Log preview with search, filter by tag, long-press to copy, and share.
+ * Mirrors iOS YDLogPreviewViewController.
+ * File parsing runs on a background thread to avoid ANR.
  */
 public class YDLogPreviewFragment extends Fragment {
 
     private static final String ARG_FILE_PATH = "arg_file_path";
 
     private static final String[] FILTER_OPTIONS = {
-            "All", "Error", "Crash", "Request", "ReqError",
-            "Info", "Detail", "Debug", "Verbose", "Func"
+            "All Log", "Level Error", "Crash Log", "HTTP Request", "HTTP Error",
+            "Level Info", "Level Detail", "Level Debug", "Level Verbose",
+            "Function Call", "Forward Call"
     };
 
     private static final String[] FILTER_KEYS = {
-            null,
+            YDLogService.KEY_ALL_LINES,
             YDLogService.KEY_ERROR,
             YDLogService.KEY_CRASH,
             YDLogService.KEY_REQUEST,
@@ -50,18 +63,21 @@ public class YDLogPreviewFragment extends Fragment {
             YDLogService.KEY_DETAIL,
             YDLogService.KEY_DEBUG,
             YDLogService.KEY_VERBOSE,
-            YDLogService.KEY_FUNC
+            YDLogService.KEY_FUNC,
+            YDLogService.KEY_FUNC_ERR
     };
 
     private RecyclerView mRecyclerView;
     private EditText mSearchEdit;
+    private View mLoadingView;
+    private TextView mTitleView;
     private LogLineAdapter mAdapter;
 
     private List<String> mAllLines = new ArrayList<>();
-    private List<String> mDisplayLines = new ArrayList<>();
+    private final List<String> mDisplayLines = new ArrayList<>();
     private Map<String, Object> mParsedData;
     private String mFilePath;
-    private String mCurrentFilterKey = null;
+    private String mCurrentFilterKey = YDLogService.KEY_ALL_LINES;
     private String mSearchKeyword = "";
 
     public static YDLogPreviewFragment newInstance(String filePath) {
@@ -83,12 +99,21 @@ public class YDLogPreviewFragment extends Fragment {
     public void onViewCreated(@NonNull View view, @Nullable Bundle savedInstanceState) {
         super.onViewCreated(view, savedInstanceState);
 
+        setupStatusBar(view);
+
+        view.findViewById(R.id.iv_back).setOnClickListener(v -> {
+            if (getActivity() != null) getActivity().onBackPressed();
+        });
+
+        mTitleView = view.findViewById(R.id.tv_title);
         mRecyclerView = view.findViewById(R.id.rv_log_content);
         mSearchEdit = view.findViewById(R.id.et_search);
+        mLoadingView = view.findViewById(R.id.tv_loading);
         TextView tvFilter = view.findViewById(R.id.tv_filter);
         TextView tvShare = view.findViewById(R.id.tv_share);
 
         mRecyclerView.setLayoutManager(new LinearLayoutManager(requireContext()));
+        mRecyclerView.setItemAnimator(null);
         mAdapter = new LogLineAdapter();
         mRecyclerView.setAdapter(mAdapter);
 
@@ -96,6 +121,7 @@ public class YDLogPreviewFragment extends Fragment {
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                 mSearchKeyword = v.getText().toString().trim();
                 applyFilter();
+                hideKeyboard();
                 return true;
             }
             return false;
@@ -107,21 +133,57 @@ public class YDLogPreviewFragment extends Fragment {
         if (getArguments() != null) {
             mFilePath = getArguments().getString(ARG_FILE_PATH);
         }
-        parseFile();
+
+        updateTitle();
+        parseFileAsync();
+    }
+
+    private void setupStatusBar(View view) {
+        View statusBar = view.findViewById(R.id.yd_status_bar);
+        ViewCompat.setOnApplyWindowInsetsListener(view, (v, insets) -> {
+            Insets systemBars = insets.getInsets(WindowInsetsCompat.Type.statusBars());
+            ViewGroup.LayoutParams params = statusBar.getLayoutParams();
+            params.height = systemBars.top;
+            statusBar.setLayoutParams(params);
+            return insets;
+        });
+        view.requestApplyInsets();
+    }
+
+    private void updateTitle() {
+        if (mFilePath == null || mTitleView == null) return;
+        YDLogService service = YDLog.getService();
+        if (service != null) {
+            mTitleView.setText(service.getDisplayTitle(mFilePath));
+        }
     }
 
     @SuppressWarnings("unchecked")
-    private void parseFile() {
-        YDLogService service = YDLog.getService();
-        if (service == null || mFilePath == null) return;
+    private void parseFileAsync() {
+        if (mLoadingView != null) mLoadingView.setVisibility(View.VISIBLE);
 
-        mParsedData = service.parseLogFile(mFilePath);
-        Object lines = mParsedData.get(YDLogService.KEY_ALL_LINES);
-        if (lines instanceof List) {
-            mAllLines = (List<String>) lines;
-        }
+        new Thread(() -> {
+            YDLogService service = YDLog.getService();
+            if (service == null || mFilePath == null) return;
 
-        applyFilter();
+            Map<String, Object> parsed = service.parseLogFile(mFilePath);
+            List<String> allLines = new ArrayList<>();
+            Object lines = parsed.get(YDLogService.KEY_ALL_LINES);
+            if (lines instanceof List) {
+                allLines = (List<String>) lines;
+            }
+
+            final List<String> finalLines = allLines;
+            final Map<String, Object> finalParsed = parsed;
+
+            new Handler(Looper.getMainLooper()).post(() -> {
+                if (!isAdded()) return;
+                mAllLines = finalLines;
+                mParsedData = finalParsed;
+                if (mLoadingView != null) mLoadingView.setVisibility(View.GONE);
+                applyFilter();
+            });
+        }).start();
     }
 
     @SuppressWarnings("unchecked")
@@ -129,7 +191,7 @@ public class YDLogPreviewFragment extends Fragment {
         mDisplayLines.clear();
 
         List<String> source;
-        if (mCurrentFilterKey != null && mParsedData != null) {
+        if (!YDLogService.KEY_ALL_LINES.equals(mCurrentFilterKey) && mParsedData != null) {
             Object indices = mParsedData.get(mCurrentFilterKey);
             if (indices instanceof List) {
                 List<Integer> idxList = (List<Integer>) indices;
@@ -158,6 +220,9 @@ public class YDLogPreviewFragment extends Fragment {
         }
 
         mAdapter.notifyDataSetChanged();
+        if (!mDisplayLines.isEmpty()) {
+            mRecyclerView.scrollToPosition(0);
+        }
     }
 
     private void showFilterDialog() {
@@ -185,9 +250,28 @@ public class YDLogPreviewFragment extends Fragment {
             shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(Intent.createChooser(shareIntent, "Share Log"));
         } catch (Exception e) {
-            android.widget.Toast.makeText(requireContext(),
+            Toast.makeText(requireContext(),
                     "Cannot share: " + e.getMessage(),
-                    android.widget.Toast.LENGTH_SHORT).show();
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void copyToClipboard(String text) {
+        if (!isAdded() || getContext() == null) return;
+        ClipboardManager clipboard = (ClipboardManager)
+                requireContext().getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("log", text));
+            Toast.makeText(requireContext(), "Copied", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void hideKeyboard() {
+        if (getActivity() == null || mSearchEdit == null) return;
+        InputMethodManager imm = (InputMethodManager)
+                getActivity().getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.hideSoftInputFromWindow(mSearchEdit.getWindowToken(), 0);
         }
     }
 
@@ -207,9 +291,12 @@ public class YDLogPreviewFragment extends Fragment {
         public void onBindViewHolder(@NonNull LogLineViewHolder holder, int position) {
             String line = mDisplayLines.get(position);
             holder.tvLine.setText(line);
+            holder.tvLine.setTextColor(getLineColor(line));
 
-            int color = getLineColor(line);
-            holder.tvLine.setTextColor(color);
+            holder.itemView.setOnLongClickListener(v -> {
+                copyToClipboard(line);
+                return true;
+            });
         }
 
         @Override
@@ -228,21 +315,25 @@ public class YDLogPreviewFragment extends Fragment {
     }
 
     private int getLineColor(String line) {
-        if (line.startsWith("Erro") || line.startsWith("Cras") || line.startsWith("ReqE")) {
-            return Color.parseColor("#FF3B30");
+        if (line.length() < 4) return Color.parseColor("#333333");
+
+        String prefix = line.substring(0, 4);
+        switch (prefix) {
+            case "Erro":
+            case "Cras":
+            case "ReqE":
+                return Color.parseColor("#FF3B30");
+            case "ReqA":
+                return Color.parseColor("#34C759");
+            case "Info":
+            case "Moni":
+                return Color.parseColor("#007AFF");
+            case "Dbug":
+                return Color.parseColor("#FF9500");
+            case "Verb":
+                return Color.parseColor("#8E8E93");
+            default:
+                return Color.parseColor("#333333");
         }
-        if (line.startsWith("ReqA")) {
-            return Color.parseColor("#34C759");
-        }
-        if (line.startsWith("Info") || line.startsWith("Monitor")) {
-            return Color.parseColor("#007AFF");
-        }
-        if (line.startsWith("Dbug")) {
-            return Color.parseColor("#FF9500");
-        }
-        if (line.startsWith("Verb")) {
-            return Color.parseColor("#8E8E93");
-        }
-        return Color.parseColor("#333333");
     }
 }

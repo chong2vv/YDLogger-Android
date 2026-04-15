@@ -132,7 +132,27 @@ public class YDLogService {
      */
     public Map<String, Object> parseLogFile(String filePath) {
         Map<String, Object> result = new HashMap<>();
-        List<String> allLines = new ArrayList<>();
+        List<String> rawLines = new ArrayList<>();
+
+        try {
+            File file = new File(filePath);
+            BufferedReader reader = new BufferedReader(new FileReader(file), 8192);
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.length() > 0 && line.charAt(0) == '\0') break;
+                if (!line.isEmpty()) {
+                    rawLines.add(line);
+                }
+            }
+            reader.close();
+        } catch (Exception e) {
+            Log.e(TAG, "parseLogFile error", e);
+            result.put(KEY_ALL_LINES, rawLines);
+            return result;
+        }
+
+        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
+        List<String> finalLines = new ArrayList<>(rawLines.size());
         List<Integer> errorArr = new ArrayList<>();
         List<Integer> infoArr = new ArrayList<>();
         List<Integer> detailArr = new ArrayList<>();
@@ -144,76 +164,45 @@ public class YDLogService {
         List<Integer> funcErrArr = new ArrayList<>();
         List<Integer> crashArr = new ArrayList<>();
 
-        try {
-            File file = new File(filePath);
-            BufferedReader reader = new BufferedReader(new FileReader(file));
-            String line;
-            while ((line = reader.readLine()) != null) {
-                allLines.add(line);
-            }
-            reader.close();
-        } catch (Exception e) {
-            Log.e(TAG, "parseLogFile error", e);
-            result.put(KEY_ALL_LINES, allLines);
-            return result;
-        }
+        StringBuilder pendingMultiline = new StringBuilder();
 
-        SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
-        List<Integer> deleteIndices = new ArrayList<>();
-        StringBuilder appendingStr = new StringBuilder();
-        int lastTagIndex = 0;
-
-        for (int i = 0; i < allLines.size(); i++) {
-            String str = allLines.get(i);
-
-            if (str.isEmpty() || isNullBytes(str)) {
-                deleteIndices.add(i);
-                continue;
-            }
-
+        for (String str : rawLines) {
             int spaceIdx = str.indexOf(' ');
             String tag = spaceIdx > 0 ? str.substring(0, spaceIdx) : str;
             boolean isTag = KNOWN_TAGS.contains(tag);
 
             if (isTag) {
-                if (appendingStr.length() > 0) {
-                    allLines.set(lastTagIndex, appendingStr.toString());
-                    appendingStr.setLength(0);
+                if (pendingMultiline.length() > 0) {
+                    int lastIdx = finalLines.size() - 1;
+                    if (lastIdx >= 0) {
+                        finalLines.set(lastIdx, pendingMultiline.toString());
+                    }
+                    pendingMultiline.setLength(0);
                 }
-
-                categorizeTag(tag, i - deleteIndices.size(),
-                        errorArr, infoArr, detailArr, debugArr, verboseArr,
-                        reqArr, reqErrArr, funcArr, funcErrArr, crashArr);
 
                 String formatted = formatTimestamp(str, sdf);
-                if (formatted != null) {
-                    allLines.set(i, formatted);
-                }
+                finalLines.add(formatted != null ? formatted : str);
+                int idx = finalLines.size() - 1;
+                categorizeTag(tag, idx,
+                        errorArr, infoArr, detailArr, debugArr, verboseArr,
+                        reqArr, reqErrArr, funcArr, funcErrArr, crashArr);
             } else {
-                if (i == 0) {
-                    result.put(KEY_ALL_LINES, allLines);
-                    return result;
+                if (finalLines.isEmpty()) {
+                    finalLines.add(str);
+                    continue;
                 }
-                deleteIndices.add(i);
-                if (appendingStr.length() == 0) {
-                    appendingStr.append(allLines.get(i - 1)).append("\n");
-                    lastTagIndex = i - 1;
+                if (pendingMultiline.length() == 0) {
+                    pendingMultiline.append(finalLines.get(finalLines.size() - 1));
                 }
-                appendingStr.append(str).append("\n");
-
-                if (i == allLines.size() - 1 && appendingStr.length() > 0) {
-                    allLines.set(lastTagIndex, appendingStr.toString());
-                }
+                pendingMultiline.append("\n").append(str);
             }
         }
 
-        int removed = 0;
-        for (int idx : deleteIndices) {
-            allLines.remove(idx - removed);
-            removed++;
+        if (pendingMultiline.length() > 0 && !finalLines.isEmpty()) {
+            finalLines.set(finalLines.size() - 1, pendingMultiline.toString());
         }
 
-        result.put(KEY_ALL_LINES, allLines);
+        result.put(KEY_ALL_LINES, finalLines);
         result.put(KEY_ERROR, errorArr);
         result.put(KEY_INFO, infoArr);
         result.put(KEY_DETAIL, detailArr);
@@ -243,6 +232,33 @@ public class YDLogService {
         } catch (Exception ignored) {
         }
         return filePath;
+    }
+
+    /**
+     * Get actual content size of a log file (excludes trailing null bytes from mmap).
+     */
+    public long getActualFileSize(String filePath) {
+        try {
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(filePath, "r");
+            long length = raf.length();
+            if (length == 0) { raf.close(); return 0; }
+
+            long lo = 0, hi = length - 1;
+            while (lo <= hi) {
+                long mid = (lo + hi) >>> 1;
+                raf.seek(mid);
+                int b = raf.read();
+                if (b == 0) {
+                    hi = mid - 1;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            raf.close();
+            return lo;
+        } catch (Exception e) {
+            return new File(filePath).length();
+        }
     }
 
     // --- Internal ---
