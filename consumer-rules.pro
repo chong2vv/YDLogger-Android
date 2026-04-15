@@ -1,0 +1,1 @@
+-keep class com.ydlogger.core.YDMmapBridge { *; }

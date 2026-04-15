@@ -1,0 +1,3 @@
+[submodule "src/main/cpp/yd-mmap-core"]
+	path = src/main/cpp/yd-mmap-core
+	url = https://github.com/chong2vv/yd-mmap-core.git
